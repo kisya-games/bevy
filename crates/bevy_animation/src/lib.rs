@@ -453,19 +453,22 @@ impl AnimationClip {
         trigger_fn: impl Fn(&mut Commands, Entity, f32, f32) + Send + Sync + 'static,
     ) {
         self.duration = self.duration.max(time);
-        let triggers = self.events.entry(target).or_default();
-        match triggers.binary_search_by_key(&FloatOrd(time), |e| FloatOrd(e.time)) {
-            Ok(index) | Err(index) => triggers.insert(
-                index,
-                TimedAnimationEvent {
-                    time,
-                    event: AnimationEventData {
-                        trigger: AnimationEventFn(Arc::new(trigger_fn)),
-                    },
-                },
-            ),
-        }
+        insert_timed_event(self.events.entry(target).or_default(), time, trigger_fn);
     }
+}
+
+fn insert_timed_event(
+    events: &mut Vec<TimedAnimationEvent>,
+    time: f32,
+    trigger_fn: impl Fn(&mut Commands, Entity, f32, f32) + Send + Sync + 'static,
+) {
+    let index = match events.binary_search_by_key(&FloatOrd(time), |e| FloatOrd(e.time)) {
+        Ok(index) | Err(index) => index,
+    };
+    let event = AnimationEventData {
+        trigger: AnimationEventFn(Arc::new(trigger_fn)),
+    };
+    events.insert(index, TimedAnimationEvent { time, event });
 }
 
 /// Repetition behavior of an animation.
@@ -530,6 +533,9 @@ pub struct ActiveAnimation {
     /// `true` if the animation was completed at least once this tick.
     just_completed: bool,
     paused: bool,
+    /// `true` if [`advance_to`](Self::advance_to) wrapped past the end of the clip this tick.
+    wrapped: bool,
+    events_enabled: bool,
 }
 
 impl Default for ActiveAnimation {
@@ -544,6 +550,8 @@ impl Default for ActiveAnimation {
             completions: 0,
             just_completed: false,
             paused: false,
+            wrapped: false,
+            events_enabled: true,
         }
     }
 }
@@ -598,11 +606,13 @@ impl ActiveAnimation {
     #[inline]
     fn mark_events_triggered(&mut self) {
         self.last_seek_time = Some(self.seek_time);
+        self.wrapped = false;
     }
 
     /// Reset back to the initial state as if no time has elapsed.
     pub fn replay(&mut self) {
         self.just_completed = false;
+        self.wrapped = false;
         self.completions = 0;
         self.elapsed = 0.0;
         self.last_seek_time = None;
@@ -711,6 +721,7 @@ impl ActiveAnimation {
     /// Use [`seek_to`](Self::seek_to) if this is desired.
     pub fn set_seek_time(&mut self, seek_time: f32) -> &mut Self {
         self.last_seek_time = Some(seek_time);
+        self.wrapped = false;
         self.seek_time = seek_time;
         self
     }
@@ -722,6 +733,7 @@ impl ActiveAnimation {
     /// Use [`set_seek_time`](Self::set_seek_time) if this is undesired.
     pub fn seek_to(&mut self, seek_time: f32) -> &mut Self {
         self.last_seek_time = Some(self.seek_time);
+        self.wrapped = false;
         self.seek_time = seek_time;
         self
     }
@@ -733,7 +745,34 @@ impl ActiveAnimation {
     /// Use [`set_seek_time`](Self::set_seek_time) if this is undesired.
     pub fn rewind(&mut self) -> &mut Self {
         self.last_seek_time = Some(self.seek_time);
+        self.wrapped = false;
         self.seek_time = 0.0;
+        self
+    }
+
+    /// Seeks forward to `seek_time`, wrapping past the end of the clip if it's earlier than
+    /// the current time.
+    ///
+    /// Like [`seek_to`](Self::seek_to), the events between the current time and `seek_time`
+    /// will be triggered on the next update, which lets a paused animation be driven forward
+    /// by hand.
+    pub fn advance_to(&mut self, seek_time: f32) -> &mut Self {
+        let wrapped = seek_time < self.seek_time;
+        self.seek_to(seek_time);
+        self.wrapped = wrapped;
+        self
+    }
+
+    /// Returns `true` if this animation triggers its events.
+    pub fn events_enabled(&self) -> bool {
+        self.events_enabled
+    }
+
+    /// Sets whether this animation triggers its events.
+    ///
+    /// Events passed while disabled are skipped, rather than triggered once re-enabled.
+    pub fn set_events_enabled(&mut self, enabled: bool) -> &mut Self {
+        self.events_enabled = enabled;
         self
     }
 }
@@ -1013,21 +1052,23 @@ fn trigger_untargeted_animation_events(
 
         let active_animations = &mut player.bypass_change_detection().active_animations;
         for (index, active_animation) in active_animations.iter_mut() {
-            let Some(clip) = graph
-                .get(*index)
-                .and_then(|node| match &node.node_type {
-                    BlendNodeType::Clip(handle) => Some(handle),
-                    BlendNodeType::Blend | BlendNodeType::Add => None,
-                })
-                .and_then(|id| clips.get(id))
-            else {
+            let Some(node) = graph.get(*index) else {
+                continue;
+            };
+            let BlendNodeType::Clip(ref handle) = node.node_type else {
+                continue;
+            };
+            let Some(clip) = clips.get(handle) else {
                 continue;
             };
 
-            let triggered_events =
+            let clip_events =
                 TriggeredEvents::from_animation(AnimationEventTarget::Root, clip, active_animation);
-            for TimedAnimationEvent { time, event } in
-                triggered_events.iter().flat_map(|e| e.iter())
+            let node_events = TriggeredEvents::from_events(&node.events, active_animation);
+            for TimedAnimationEvent { time, event } in clip_events
+                .iter()
+                .chain(&node_events)
+                .flat_map(TriggeredEvents::iter)
             {
                 event.trigger(&mut commands, entity, *time, active_animation.weight);
             }
@@ -1429,7 +1470,16 @@ impl<'a> TriggeredEvents<'a> {
         clip: &'a AnimationClip,
         active_animation: &ActiveAnimation,
     ) -> Option<Self> {
-        let events = clip.events.get(&target)?;
+        Self::from_events(clip.events.get(&target)?, active_animation)
+    }
+
+    fn from_events(
+        events: &'a [TimedAnimationEvent],
+        active_animation: &ActiveAnimation,
+    ) -> Option<Self> {
+        if !active_animation.events_enabled {
+            return None;
+        }
         let last_time = active_animation.last_seek_time?;
         let this_time = active_animation.seek_time;
         let paused = active_animation.paused;
@@ -1440,8 +1490,10 @@ impl<'a> TriggeredEvents<'a> {
             return None;
         }
 
-        // The animation completed this tick, while still playing.
-        let looping = !paused && active_animation.just_completed && !is_finished;
+        // The animation completed this tick, while still playing, or was
+        // advanced past its end.
+        let looping = active_animation.wrapped
+            || (!paused && active_animation.just_completed && !is_finished);
         // The reverse is deduced from which direction `seek_time` moved
         // in relation to the `last_seek_time`, unless it's looping.
         let reverse = if looping || this_time == last_time {
@@ -1824,12 +1876,78 @@ mod tests {
         }
     }
 
+    mod node_events {
+        use super::*;
+
+        fn clip() -> AnimationClip {
+            let mut clip = AnimationClip::default();
+            clip.add_event(0.0, A);
+            clip.add_event(0.25, A);
+            clip.add_event(0.5, A);
+            clip.set_duration(1.0);
+            clip
+        }
+
+        #[test]
+        fn advance_to_wraps_forward() {
+            let clip = clip();
+            let mut active_animation = ActiveAnimation::default();
+            active_animation.pause().set_seek_time(0.4);
+
+            active_animation.advance_to(0.1); // 0.4 : 0.1, past the end
+            assert_triggered_events_with(&active_animation, &clip, [0.5, 0.0]);
+            active_animation.mark_events_triggered();
+
+            active_animation.advance_to(0.3); // 0.1 : 0.3
+            assert_triggered_events_with(&active_animation, &clip, [0.25]);
+        }
+
+        #[test]
+        fn disabled_events_are_skipped() {
+            let clip = clip();
+            let mut active_animation = ActiveAnimation::default();
+            active_animation.pause().set_seek_time(0.1);
+
+            active_animation.set_events_enabled(false).advance_to(0.3); // 0.1 : 0.3
+            assert_triggered_events_with(&active_animation, &clip, []);
+            active_animation.mark_events_triggered();
+
+            active_animation.set_events_enabled(true).advance_to(0.6); // 0.3 : 0.6
+            assert_triggered_events_with(&active_animation, &clip, [0.5]);
+        }
+
+        #[test]
+        fn node_events_belong_to_their_node() {
+            let mut graph = BlendGraph::new();
+            let root = graph.root;
+            let with_events = graph.add_clip(bevy_asset::Handle::default(), 1.0, root);
+            let without_events = graph.add_clip(bevy_asset::Handle::default(), 1.0, root);
+            graph.add_event_to_node(with_events, 0.5, A);
+            graph.add_event_to_node(with_events, 0.2, A);
+
+            let mut active_animation = ActiveAnimation::default();
+            active_animation.pause().set_seek_time(0.1);
+            active_animation.advance_to(0.6);
+
+            let fired = |node| {
+                TriggeredEvents::from_events(&graph[node].events, &active_animation)
+                    .iter()
+                    .flat_map(TriggeredEvents::iter)
+                    .map(|event| event.time)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(fired(with_events), [0.2, 0.5]);
+            assert_eq!(fired(without_events), Vec::<f32>::new());
+        }
+    }
+
     #[test]
     fn active_weight_scales_graph_weight() {
         let node = graph::BlendGraphNode {
             node_type: BlendNodeType::Blend,
             mask: 0,
             weight: 2.0,
+            ..Default::default()
         };
         let mut active_animation = ActiveAnimation::default();
         active_animation.set_weight(0.25);

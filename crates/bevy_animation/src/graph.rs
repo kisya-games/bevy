@@ -13,10 +13,11 @@ use bevy_asset::{
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
+    entity::Entity,
     message::MessageReader,
     reflect::ReflectComponent,
     resource::Resource,
-    system::{Res, ResMut},
+    system::{Commands, Res, ResMut},
     template::FromTemplate,
 };
 use bevy_platform::collections::HashMap;
@@ -31,7 +32,10 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use thiserror::Error;
 
-use crate::{ActiveAnimation, AnimationClip, AnimationTargetId};
+use crate::{
+    insert_timed_event, ActiveAnimation, AnimationClip, AnimationEvent, AnimationEventTrigger,
+    AnimationTargetId, TimedAnimationEvent,
+};
 
 /// A graph structure that describes how animation clips are to be blended
 /// together.
@@ -202,6 +206,14 @@ pub struct BlendGraphNode {
     /// [Add]: BlendNodeType::Add
     /// [active animation weight]: crate::ActiveAnimation::weight
     pub weight: f32,
+
+    /// Events triggered on the [`AnimationPlayer`] entity as this clip node plays.
+    ///
+    /// Unlike the clip's own events, these belong to this node only, so other
+    /// nodes playing the same clip don't trigger them.
+    ///
+    /// [`AnimationPlayer`]: crate::AnimationPlayer
+    pub(crate) events: Vec<TimedAnimationEvent>,
 }
 
 /// Animation node data specific to the type of node (clip, blend, or add).
@@ -478,6 +490,7 @@ impl BlendGraph {
             node_type: BlendNodeType::Clip(clip),
             mask: 0,
             weight,
+            events: Vec::new(),
         });
         self.graph.add_edge(parent, node_index, ());
         node_index
@@ -498,6 +511,7 @@ impl BlendGraph {
             node_type: BlendNodeType::Clip(clip),
             mask,
             weight,
+            events: Vec::new(),
         });
         self.graph.add_edge(parent, node_index, ());
         node_index
@@ -537,6 +551,7 @@ impl BlendGraph {
             node_type: BlendNodeType::Blend,
             mask: 0,
             weight,
+            events: Vec::new(),
         });
         self.graph.add_edge(parent, node_index, ());
         node_index
@@ -560,6 +575,7 @@ impl BlendGraph {
             node_type: BlendNodeType::Blend,
             mask,
             weight,
+            events: Vec::new(),
         });
         self.graph.add_edge(parent, node_index, ());
         node_index
@@ -577,6 +593,7 @@ impl BlendGraph {
             node_type: BlendNodeType::Add,
             mask: 0,
             weight,
+            events: Vec::new(),
         });
         self.graph.add_edge(parent, node_index, ());
         node_index
@@ -600,6 +617,7 @@ impl BlendGraph {
             node_type: BlendNodeType::Add,
             mask,
             weight,
+            events: Vec::new(),
         });
         self.graph.add_edge(parent, node_index, ());
         node_index
@@ -665,6 +683,48 @@ impl BlendGraph {
     /// the specified groups.
     pub fn add_target_to_mask_group(&mut self, target: AnimationTargetId, mask_group: u32) {
         *self.mask_groups.entry(target).or_default() |= 1 << mask_group;
+    }
+
+    /// Adds an [`EntityEvent`] to a clip node.
+    ///
+    /// The `event` will be cloned and triggered on the [`AnimationPlayer`] entity once the `time`
+    /// (in seconds) is reached while the node plays. Other nodes playing the same clip don't
+    /// trigger it.
+    ///
+    /// See also [`AnimationClip::add_event`], for events every node playing the clip triggers.
+    ///
+    /// [`EntityEvent`]: bevy_ecs::event::EntityEvent
+    /// [`AnimationPlayer`]: crate::AnimationPlayer
+    pub fn add_event_to_node(
+        &mut self,
+        node: BlendNodeIndex,
+        time: f32,
+        event: impl AnimationEvent,
+    ) {
+        self.add_event_fn_to_node(
+            node,
+            time,
+            move |commands: &mut Commands, target: Entity, _time: f32, _weight: f32| {
+                commands.trigger_with(event.clone(), AnimationEventTrigger { target });
+            },
+        );
+    }
+
+    /// Adds an event function to a clip node.
+    ///
+    /// The `func` will trigger on the [`AnimationPlayer`] entity once the `time` (in seconds) is
+    /// reached while the node plays. Other nodes playing the same clip don't trigger it.
+    ///
+    /// See also [`AnimationClip::add_event_fn`], for events every node playing the clip triggers.
+    ///
+    /// [`AnimationPlayer`]: crate::AnimationPlayer
+    pub fn add_event_fn_to_node(
+        &mut self,
+        node: BlendNodeIndex,
+        time: f32,
+        func: impl Fn(&mut Commands, Entity, f32, f32) + Send + Sync + 'static,
+    ) {
+        insert_timed_event(&mut self.graph[node].events, time, func);
     }
 }
 
@@ -734,6 +794,7 @@ impl Default for BlendGraphNode {
             node_type: Default::default(),
             mask: 0,
             weight: 1.0,
+            events: Vec::new(),
         }
     }
 }
@@ -785,6 +846,7 @@ impl AssetLoader for BlendGraphAssetLoader {
                 },
                 mask: serialized_node.mask,
                 weight: serialized_node.weight,
+                events: Vec::new(),
             });
         }
         for edge in serialized_blend_graph.graph.raw_edges() {
