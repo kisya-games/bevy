@@ -663,6 +663,16 @@ impl BlendGraph {
         self.graph.node_indices()
     }
 
+    /// Iterates over the nodes directly under `node`.
+    pub fn children(&self, node: BlendNodeIndex) -> impl Iterator<Item = BlendNodeIndex> + '_ {
+        self.graph.neighbors_directed(node, Direction::Outgoing)
+    }
+
+    /// Iterates over the nodes directly above `node`.
+    pub fn parents(&self, node: BlendNodeIndex) -> impl Iterator<Item = BlendNodeIndex> + '_ {
+        self.graph.neighbors_directed(node, Direction::Incoming)
+    }
+
     /// Serializes the animation graph to the given [`Write`]r in RON format.
     ///
     /// If writing to a file, it can later be loaded with the
