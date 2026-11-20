@@ -414,13 +414,12 @@ impl<A: Blendable> AnimationCurveEvaluator for BlendableCurveEvaluator<A> {
     }
 
     fn commit(&mut self, mut entity: AnimationEntityMut) -> Result<(), AnimationEvaluationError> {
-        let property = self.property.get_mut(&mut entity)?;
-        *property = self
-            .evaluator
-            .stack
-            .pop()
-            .ok_or_else(inconsistent::<BlendableCurveEvaluator<A>>)?
-            .value;
+        // Every contribution weighed zero, e.g. under a blend node faded out to
+        // zero, so the property keeps its value.
+        let Some(top) = self.evaluator.stack.pop() else {
+            return Ok(());
+        };
+        *self.property.get_mut(&mut entity)? = top.value;
         self.evaluator.stack.clear();
         Ok(())
     }
@@ -762,13 +761,6 @@ where
             core: UnevenCore::new(keyframes)?,
         })
     }
-}
-
-fn inconsistent<P>() -> AnimationEvaluationError
-where
-    P: 'static + ?Sized,
-{
-    AnimationEvaluationError::InconsistentEvaluatorImplementation(TypeId::of::<P>())
 }
 
 /// Returns an [`AnimatedField`] with a given `$component` and `$field`.
